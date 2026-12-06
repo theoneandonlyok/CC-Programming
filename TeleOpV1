@@ -1,0 +1,556 @@
+package org.firstinspires.ftc.teamcode;
+
+import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
+import com.qualcomm.hardware.lynx.LynxModule;
+import com.qualcomm.robotcore.eventloop.opmode.OpMode;
+import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
+import com.qualcomm.robotcore.hardware.DcMotor;
+import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.HardwareMap;
+import com.qualcomm.robotcore.hardware.PIDFCoefficients;
+
+import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
+import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
+
+/**
+ * ONE-FILE TeleOp:
+ *  - goBILDA Pinpoint localization read directly (no Pedro), robot-centric mecanum driving
+ *  - Turret auto-aims at the alliance goal from the robot's field position
+ *  - Flywheel RPM is picked from the distance to the goal
+ *
+ * GAMEPAD 1
+ *   Left stick / right stick X ... drive / turn
+ *   A ........................... auto-track ON/OFF (OFF = turret returns to center)
+ *   Y ........................... flywheel ON/OFF (RPM follows distance automatically)
+ *   D-pad up / down ............. flywheel RPM trim +50 / -50
+ *   D-pad left / right .......... aim trim +1 / -1 degree (left = counter-clockwise)
+ *   BACK + START ................ relocalize: put robot at its start spot, then press both
+ *   Controller rumbles when flywheel is at speed AND turret is locked on.
+ *
+ * INIT: X = BLUE alliance, B = RED alliance.
+ *       The turret MUST be pointing straight forward at init (encoder is zeroed here).
+ *       BACK in init re-zeroes it.
+ */
+@TeleOp(name = "Teleop - Auto Track", group = "Main")
+public class TeleOpMain extends OpMode {
+
+    // ============================================================
+    //  TUNE / SET THESE - field & driver settings
+    // ============================================================
+    /** BLUE goal aim point in field coordinates (inches; origin = a field corner, +X right, +Y up, 144 x 144). Red is mirrored automatically.
+     *  PLACEHOLDER - verify on the field. */
+    public static double BLUE_GOAL_X = 8;
+    public static double BLUE_GOAL_Y = 136;
+
+    /** Start pose (blue side; red is mirrored). PLACEHOLDER - set to where you really start.
+     *  Heading in radians, 0 = facing +X, counter-clockwise positive. */
+    public static double START_X = 72;
+    public static double START_Y = 8;
+    public static double START_HEADING = Math.toRadians(90);
+
+    /** Turret pivot position relative to robot center: forward / left, inches. */
+    public static double TURRET_OFFSET_X = 0;
+    public static double TURRET_OFFSET_Y = 0;
+
+    public static double RPM_TRIM_STEP = 50;
+    public static double AIM_TRIM_STEP_DEG = 1.0;
+    public static double READY_TURRET_TOLERANCE_DEG = 2.0;
+    public static double STICK_DEADZONE = 0.05;
+    /** Smoothing of the robot rotation-rate estimate (0..1, higher = less smoothing). */
+    public static double OMEGA_ALPHA = 0.4;
+
+    // ---- Pinpoint (set these to match your robot) ----
+    public static String PINPOINT_NAME = "pinpoint";
+    /** Forward (X) pod: sideways distance from the robot's tracking point, mm. LEFT = positive. */
+    public static double POD_X_OFFSET_MM = 0;
+    /** Strafe (Y) pod: forward distance from the robot's tracking point, mm. FORWARD = positive. */
+    public static double POD_Y_OFFSET_MM = 0;
+    /** Flip if the pose X (or Y) goes the wrong way when you push the robot forward (or left). */
+    public static boolean X_POD_REVERSED = false;
+    public static boolean Y_POD_REVERSED = false;
+
+    // ---- Drive motors (mecanum) ----
+    public static String LF_NAME = "fl";
+    public static String RF_NAME = "fr";
+    public static String LB_NAME = "bl";
+    public static String RB_NAME = "br";
+    public static boolean LF_REVERSED = true;
+    public static boolean LB_REVERSED = true;
+    public static boolean RF_REVERSED = false;
+    public static boolean RB_REVERSED = false;
+
+    private static final double FIELD_SIZE = 144.0;
+
+    // ============================================================
+    //  State
+    // ============================================================
+    private GoBildaPinpointDriver odo;
+    private DcMotorEx lf, rf, lb, rb;
+    private Turret turret;
+    private Flywheel flywheel;
+
+    private boolean red = false;
+    private boolean trackOn = true;
+    private boolean flywheelOn = false;
+    private double rpmTrim = 0;
+    private double aimTrimRad = 0;
+
+    private double lastHeading;
+    private double omega = 0;
+    private long lastNanos;
+
+    private boolean prevA, prevY, prevUp, prevDown, prevLeft, prevRight, prevReady;
+
+    // ============================================================
+    //  OpMode
+    // ============================================================
+    @Override
+    public void init() {
+        for (LynxModule hub : hardwareMap.getAll(LynxModule.class)) {
+            hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
+        }
+        initPinpoint(); // robot must be sitting still at init
+        initDrive();
+        turret = new Turret(hardwareMap);
+        flywheel = new Flywheel(hardwareMap);
+    }
+
+    @Override
+    public void init_loop() {
+        if (gamepad1.x) red = false;
+        if (gamepad1.b) red = true;
+        if (gamepad1.back) turret.zero();
+
+        telemetry.addLine("X = BLUE, B = RED. Turret must point FORWARD. BACK = re-zero turret.");
+        telemetry.addData("Alliance", red ? "RED" : "BLUE");
+        telemetry.addData("Turret angle (deg)", "%.1f", Math.toDegrees(turret.getAngle()));
+        telemetry.update();
+    }
+
+    @Override
+    public void start() {
+        setPose(startPose());
+        odo.update();
+        lastHeading = odo.getPosition().getHeading(AngleUnit.RADIANS);
+        lastNanos = System.nanoTime();
+    }
+
+    @Override
+    public void loop() {
+        // ---- timing ----
+        long now = System.nanoTime();
+        double dt = AimMath.clamp((now - lastNanos) / 1e9, 0.001, 0.1);
+        lastNanos = now;
+
+        // ---- localization ----
+        odo.update(); // must be called every loop
+        Pose2D pose = odo.getPosition();
+        double x = pose.getX(DistanceUnit.INCH);
+        double y = pose.getY(DistanceUnit.INCH);
+        double h = pose.getHeading(AngleUnit.RADIANS);
+
+        double rawOmega = AimMath.wrap(h - lastHeading) / dt;
+        omega = OMEGA_ALPHA * rawOmega + (1.0 - OMEGA_ALPHA) * omega;
+        lastHeading = h;
+
+        // ---- buttons (rising edges) ----
+        if (gamepad1.a && !prevA) trackOn = !trackOn;
+        if (gamepad1.y && !prevY) flywheelOn = !flywheelOn;
+        if (gamepad1.dpad_up && !prevUp) rpmTrim += RPM_TRIM_STEP;
+        if (gamepad1.dpad_down && !prevDown) rpmTrim -= RPM_TRIM_STEP;
+        if (gamepad1.dpad_left && !prevLeft) aimTrimRad += Math.toRadians(AIM_TRIM_STEP_DEG);
+        if (gamepad1.dpad_right && !prevRight) aimTrimRad -= Math.toRadians(AIM_TRIM_STEP_DEG);
+        prevA = gamepad1.a;
+        prevY = gamepad1.y;
+        prevUp = gamepad1.dpad_up;
+        prevDown = gamepad1.dpad_down;
+        prevLeft = gamepad1.dpad_left;
+        prevRight = gamepad1.dpad_right;
+
+        if (gamepad1.back && gamepad1.start) {
+            setPose(startPose()); // relocalize
+        }
+
+        // ---- drive ----
+        drive(-deadzone(gamepad1.left_stick_y),   // forward
+               deadzone(gamepad1.left_stick_x),   // strafe right
+               deadzone(gamepad1.right_stick_x)); // turn clockwise
+
+        // ---- aim ----
+        double goalX = red ? FIELD_SIZE - BLUE_GOAL_X : BLUE_GOAL_X;
+        double[] aim = AimMath.aim(x, y, h, TURRET_OFFSET_X, TURRET_OFFSET_Y, goalX, BLUE_GOAL_Y);
+        double distance = aim[0];
+        double desiredTurret = AimMath.wrap(aim[1] + aimTrimRad);
+
+        turret.update(trackOn ? desiredTurret : 0.0, omega, dt);
+
+        // ---- flywheel ----
+        if (flywheelOn) {
+            double rpm = Flywheel.rpmForDistance(distance) + rpmTrim;
+            if (Math.abs(rpm - flywheel.getTargetRpm()) > 1.0) flywheel.setTargetRpm(rpm);
+        } else if (flywheel.getTargetRpm() != 0) {
+            flywheel.stop();
+        }
+        boolean atSpeed = flywheel.updateReady();
+        boolean turretLocked = trackOn
+                && Math.abs(turret.getError()) < Math.toRadians(READY_TURRET_TOLERANCE_DEG);
+        boolean ready = atSpeed && turretLocked;
+        if (ready && !prevReady) gamepad1.rumble(150);
+        prevReady = ready;
+
+        // ---- telemetry ----
+        telemetry.addData("Alliance", red ? "RED" : "BLUE");
+        telemetry.addData("Pose (x, y, deg)", "%.1f, %.1f, %.1f", x, y, Math.toDegrees(h));
+        telemetry.addData("Distance to goal (in)", "%.1f", distance);
+        telemetry.addData("Auto-track", trackOn ? "ON" : "OFF");
+        telemetry.addData("Turret target / actual (deg)", "%.1f / %.1f",
+                Math.toDegrees(turret.getTargetAngle()), Math.toDegrees(turret.getAngle()));
+        telemetry.addData("Turret field bearing (deg)", "%.1f",
+                Math.toDegrees(AimMath.wrap(h + turret.getAngle())));
+        telemetry.addData("Flywheel", flywheelOn ? "ON" : "OFF");
+        telemetry.addData("Flywheel target / actual (rpm)", "%.0f / %.0f",
+                flywheel.getTargetRpm(), flywheel.getRpm());
+        telemetry.addData("RPM trim / aim trim (deg)", "%.0f / %.1f", rpmTrim, Math.toDegrees(aimTrimRad));
+        telemetry.addData("READY TO SHOOT", ready);
+        telemetry.update();
+    }
+
+    @Override
+    public void stop() {
+        drive(0, 0, 0);
+        turret.stop();
+        flywheel.stop();
+    }
+
+    // ============================================================
+    //  Helpers
+    // ============================================================
+    /** {x inches, y inches, heading radians} */
+    private double[] startPose() {
+        if (red) {
+            // Mirror across the field's vertical centerline.
+            return new double[]{FIELD_SIZE - START_X, START_Y, AimMath.wrap(Math.PI - START_HEADING)};
+        }
+        return new double[]{START_X, START_Y, START_HEADING};
+    }
+
+    private double deadzone(double v) {
+        return Math.abs(v) < STICK_DEADZONE ? 0 : v;
+    }
+
+    // ---- Pinpoint ----
+    // Method names below are from the goBILDA driver built into the FTC SDK. If your SDK version's
+    // setOffsets() doesn't take a DistanceUnit as the 3rd argument, delete that argument (older = mm).
+    private void initPinpoint() {
+        odo = hardwareMap.get(GoBildaPinpointDriver.class, PINPOINT_NAME);
+        odo.setOffsets(POD_X_OFFSET_MM, POD_Y_OFFSET_MM, DistanceUnit.MM);
+        odo.setEncoderResolution(GoBildaPinpointDriver.GoBildaOdometryPods.goBILDA_4_BAR_POD);
+        odo.setEncoderDirections(
+                X_POD_REVERSED ? GoBildaPinpointDriver.EncoderDirection.REVERSED : GoBildaPinpointDriver.EncoderDirection.FORWARD,
+                Y_POD_REVERSED ? GoBildaPinpointDriver.EncoderDirection.REVERSED : GoBildaPinpointDriver.EncoderDirection.FORWARD);
+        odo.resetPosAndIMU(); // zeroes position and recalibrates the IMU - robot must be stationary
+    }
+
+    /** Tell the Pinpoint where the robot is on the field. */
+    private void setPose(double[] p) {
+        odo.setPosition(new Pose2D(DistanceUnit.INCH, p[0], p[1], AngleUnit.RADIANS, p[2]));
+    }
+
+    // ---- Mecanum drive ----
+    private void initDrive() {
+        lf = hardwareMap.get(DcMotorEx.class, LF_NAME);
+        rf = hardwareMap.get(DcMotorEx.class, RF_NAME);
+        lb = hardwareMap.get(DcMotorEx.class, LB_NAME);
+        rb = hardwareMap.get(DcMotorEx.class, RB_NAME);
+        lf.setDirection(LF_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+        lb.setDirection(LB_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+        rf.setDirection(RF_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+        rb.setDirection(RB_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+        for (DcMotorEx m : new DcMotorEx[]{lf, rf, lb, rb}) {
+            m.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        }
+    }
+
+    /** Robot-centric. forward +, strafe right +, turn clockwise +. */
+    private void drive(double forward, double strafeRight, double turnCw) {
+        double pLf = forward + strafeRight + turnCw;
+        double pRf = forward - strafeRight - turnCw;
+        double pLb = forward - strafeRight + turnCw;
+        double pRb = forward + strafeRight - turnCw;
+        double max = Math.max(1.0, Math.max(Math.max(Math.abs(pLf), Math.abs(pRf)),
+                                            Math.max(Math.abs(pLb), Math.abs(pRb))));
+        lf.setPower(pLf / max);
+        rf.setPower(pRf / max);
+        lb.setPower(pLb / max);
+        rb.setPower(pRb / max);
+    }
+
+    // ============================================================
+    //  TURRET
+    //  Angle convention: 0 = straight out the robot front, positive = counter-clockwise (left).
+    // ============================================================
+    static class Turret {
+        // ---- TUNE / SET THESE ----
+        public static String MOTOR_NAME = "turret";
+        /** Flip if pushing the turret counter-clockwise makes the telemetry angle go DOWN. */
+        public static boolean REVERSED = false;
+        /** Motor encoder counts per motor rev (goBILDA 5203 19.2:1 = 537.7). */
+        public static double MOTOR_CPR = 537.7;
+        /** Motor revolutions per ONE turret revolution (ring teeth / pinion teeth). */
+        public static double MOTOR_REVS_PER_TURRET_REV = 4.0;
+        /** Motor free speed, RPM (goBILDA 5203 19.2:1 = 312). Used for rotation feedforward. */
+        public static double MOTOR_FREE_RPM = 312;
+
+        /** Physical limits so the wires never wind up (radians). */
+        public static double MIN_ANGLE = Math.toRadians(-175);
+        public static double MAX_ANGLE = Math.toRadians(175);
+
+        public static double kP = 1.5;     // power per radian of error
+        public static double kD = 0.08;    // power per (rad/s) of error rate
+        public static double kS = 0.04;    // static-friction boost outside the deadband
+        public static double DEADBAND = Math.toRadians(0.4);
+        public static double MAX_POWER = 0.8;
+        /** 1.0 = full rotation feedforward. Lower it if the turret overshoots while the robot spins. */
+        public static double ROTATION_FF_SCALE = 1.0;
+
+        private final DcMotorEx motor;
+        private final double ticksPerRad;
+        private final double ffPowerPerRadPerSec;
+
+        private double targetAngle = 0;
+        private double lastError = 0;
+        private boolean firstUpdate = true;
+
+        Turret(HardwareMap hw) {
+            motor = hw.get(DcMotorEx.class, MOTOR_NAME);
+            motor.setDirection(REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            zero();
+
+            ticksPerRad = (MOTOR_CPR * MOTOR_REVS_PER_TURRET_REV) / (2.0 * Math.PI);
+            double maxTurretRadPerSec = (MOTOR_FREE_RPM / 60.0 * 2.0 * Math.PI) / MOTOR_REVS_PER_TURRET_REV;
+            ffPowerPerRadPerSec = 1.0 / maxTurretRadPerSec;
+        }
+
+        /** Declare "the turret is pointing straight forward right now". */
+        void zero() {
+            motor.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER); // we do our own control; encoder still reads
+        }
+
+        double getAngle() { return motor.getCurrentPosition() / ticksPerRad; }
+        double getTargetAngle() { return targetAngle; }
+        double getError() { return targetAngle - getAngle(); }
+
+        /**
+         * @param desiredAngle where the turret should point relative to the robot front (radians)
+         * @param robotOmega   robot rotation rate (rad/s, CCW +). Turret must turn the opposite way
+         *                     to stay on the goal, so this is fed forward.
+         * @param dt           seconds since last call
+         */
+        void update(double desiredAngle, double robotOmega, double dt) {
+            double current = getAngle();
+            targetAngle = AimMath.chooseTurretTarget(desiredAngle, current, MIN_ANGLE, MAX_ANGLE);
+
+            double error = targetAngle - current;
+            double dError = (firstUpdate || dt <= 1e-4) ? 0 : (error - lastError) / dt;
+            lastError = error;
+            firstUpdate = false;
+
+            double power = 0;
+            if (Math.abs(error) > DEADBAND) {
+                power = kP * error + kD * dError + Math.signum(error) * kS;
+            }
+            power += -robotOmega * ffPowerPerRadPerSec * ROTATION_FF_SCALE;
+            power = AimMath.clamp(power, -MAX_POWER, MAX_POWER);
+
+            // Hard safety: never push further past a limit.
+            if (current >= MAX_ANGLE && power > 0) power = 0;
+            if (current <= MIN_ANGLE && power < 0) power = 0;
+
+            motor.setPower(power);
+        }
+
+        void stop() { motor.setPower(0); }
+    }
+
+    // ============================================================
+    //  FLYWHEEL  (one or two motors, closed-loop velocity, distance -> RPM table)
+    // ============================================================
+    static class Flywheel {
+        // ---- TUNE / SET THESE ----
+        public static String MOTOR_A_NAME = "flywheelA";
+        public static String MOTOR_B_NAME = "flywheelB";   // "" if you only have one motor
+        public static boolean A_REVERSED = false;
+        public static boolean B_REVERSED = true;
+
+        /** Encoder ticks per FLYWHEEL rev = motor CPR x motor revs per flywheel rev (6000rpm goBILDA 1:1 = 28). */
+        public static double TICKS_PER_FLYWHEEL_REV = 28;
+        /** Free speed in flywheel RPM (6000 for goBILDA 6000rpm at 1:1). Used to compute F. */
+        public static double MAX_RPM = 6000;
+
+        // Hub velocity PIDF (ticks/sec). F is computed; tune P first, then F.
+        public static double kP = 12.0;
+        public static double kI = 0.0;
+        public static double kD = 0.0;
+
+        public static double READY_TOLERANCE_RPM = 75;
+        public static double READY_TIME_MS = 120;
+
+        /**
+         * DISTANCE (inches) -> FLYWHEEL RPM.
+         * *** PLACEHOLDER NUMBERS. *** Measure on the real robot: shoot from several distances,
+         * record the lowest RPM that reliably scores. Keep distances sorted small -> large.
+         */
+        public static double[] DIST_IN = {24, 48, 72, 96, 120, 144};
+        public static double[] RPM     = {2400, 2700, 3000, 3400, 3800, 4300};
+
+        private final DcMotorEx a;
+        private final DcMotorEx b; // may be null
+        private double targetRpm = 0;
+        private long inToleranceSince = -1;
+
+        Flywheel(HardwareMap hw) {
+            a = hw.get(DcMotorEx.class, MOTOR_A_NAME);
+            b = (MOTOR_B_NAME == null || MOTOR_B_NAME.isEmpty()) ? null : hw.get(DcMotorEx.class, MOTOR_B_NAME);
+
+            a.setDirection(A_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+            if (b != null) b.setDirection(B_REVERSED ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
+
+            double maxTicksPerSec = MAX_RPM / 60.0 * TICKS_PER_FLYWHEEL_REV;
+            double f = 32767.0 / maxTicksPerSec; // hub's standard feedforward at free speed
+            for (DcMotorEx m : motors()) {
+                m.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+                m.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+                m.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+                m.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER, new PIDFCoefficients(kP, kI, kD, f));
+            }
+        }
+
+        private DcMotorEx[] motors() {
+            return b == null ? new DcMotorEx[]{a} : new DcMotorEx[]{a, b};
+        }
+
+        static double rpmForDistance(double distanceInches) {
+            return AimMath.interpolate(DIST_IN, RPM, distanceInches);
+        }
+
+        void setTargetRpm(double rpm) {
+            targetRpm = Math.max(0, Math.min(rpm, MAX_RPM));
+            double ticksPerSec = targetRpm / 60.0 * TICKS_PER_FLYWHEEL_REV;
+            for (DcMotorEx m : motors()) {
+                if (targetRpm <= 0) m.setPower(0);
+                else m.setVelocity(ticksPerSec);
+            }
+        }
+
+        void stop() { setTargetRpm(0); }
+
+        double getTargetRpm() { return targetRpm; }
+
+        double getRpm() {
+            double sum = 0;
+            for (DcMotorEx m : motors()) sum += m.getVelocity();
+            return (sum / motors().length) / TICKS_PER_FLYWHEEL_REV * 60.0;
+        }
+
+        /** True once within tolerance of the target for READY_TIME_MS. Call every loop. */
+        boolean updateReady() {
+            if (targetRpm <= 0) {
+                inToleranceSince = -1;
+                return false;
+            }
+            if (Math.abs(getRpm() - targetRpm) <= READY_TOLERANCE_RPM) {
+                if (inToleranceSince < 0) inToleranceSince = System.currentTimeMillis();
+                return System.currentTimeMillis() - inToleranceSince >= READY_TIME_MS;
+            }
+            inToleranceSince = -1;
+            return false;
+        }
+    }
+
+    // ============================================================
+    //  MATH (pure Java; angles in radians, CCW positive)
+    //  Unit-tested: wrap, turret target selection, interpolation, aim geometry.
+    // ============================================================
+    static final class AimMath {
+        private AimMath() {}
+
+        /** Wrap an angle into (-PI, PI]. */
+        static double wrap(double a) {
+            while (a > Math.PI) a -= 2.0 * Math.PI;
+            while (a <= -Math.PI) a += 2.0 * Math.PI;
+            return a;
+        }
+
+        static double clamp(double v, double lo, double hi) {
+            return Math.max(lo, Math.min(hi, v));
+        }
+
+        /**
+         * Pick the turret angle to command. Among equivalent angles (desired + k*2PI) inside the limits,
+         * take the one closest to the current angle (never unwinds the long way). If none fit, clamp to
+         * the nearest limit.
+         */
+        static double chooseTurretTarget(double desired, double current, double min, double max) {
+            double best = Double.NaN;
+            double bestDist = Double.MAX_VALUE;
+            for (int k = -2; k <= 2; k++) {
+                double c = desired + k * 2.0 * Math.PI;
+                if (c >= min && c <= max) {
+                    double d = Math.abs(c - current);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = c;
+                    }
+                }
+            }
+            if (!Double.isNaN(best)) return best;
+
+            double bestErr = Double.MAX_VALUE;
+            double bestClamped = clamp(desired, min, max);
+            for (int k = -2; k <= 2; k++) {
+                double c = desired + k * 2.0 * Math.PI;
+                double clamped = clamp(c, min, max);
+                double err = Math.abs(c - clamped);
+                if (err < bestErr - 1e-9
+                        || (Math.abs(err - bestErr) <= 1e-9
+                            && Math.abs(clamped - current) < Math.abs(bestClamped - current))) {
+                    bestErr = err;
+                    bestClamped = clamped;
+                }
+            }
+            return bestClamped;
+        }
+
+        /**
+         * Goal as seen from the turret.
+         * @return {distance in inches, turret angle relative to robot front (radians)}
+         */
+        static double[] aim(double x, double y, double h,
+                            double offX, double offY, double gx, double gy) {
+            double tx = x + Math.cos(h) * offX - Math.sin(h) * offY;
+            double ty = y + Math.sin(h) * offX + Math.cos(h) * offY;
+            double dx = gx - tx;
+            double dy = gy - ty;
+            return new double[]{Math.hypot(dx, dy), wrap(Math.atan2(dy, dx) - h)};
+        }
+
+        /** Piecewise-linear lookup; xs ascending; clamps outside the table (never extrapolates). */
+        static double interpolate(double[] xs, double[] ys, double x) {
+            int n = xs.length;
+            if (x <= xs[0]) return ys[0];
+            if (x >= xs[n - 1]) return ys[n - 1];
+            for (int i = 0; i < n - 1; i++) {
+                if (x <= xs[i + 1]) {
+                    double t = (x - xs[i]) / (xs[i + 1] - xs[i]);
+                    return ys[i] + t * (ys[i + 1] - ys[i]);
+                }
+            }
+            return ys[n - 1];
+        }
+    }
+}
